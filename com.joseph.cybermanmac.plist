@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- CybermanMac LaunchAgent: starts the agent at login.
+     1. Put cybermanmac-agent-mac-intel in your home folder (or edit the path below).
+     2. Copy this file to ~/Library/LaunchAgents/
+     3. Run: launchctl load ~/Library/LaunchAgents/com.joseph.cybermanmac.plist
+     Logs: /tmp/cybermanmac.log (protect as private operational data).
+     Note: grant Accessibility to this exact executable for keyboard/mouse;
+     grant Screen Recording to the capture executable if screenshots fail. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.joseph.cybermanmac</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/YOUR_USERNAME/cybermanmac-agent-mac-intel</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/tmp/cybermanmac.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/cybermanmac.log</string>
+</dict>
+</plist>
