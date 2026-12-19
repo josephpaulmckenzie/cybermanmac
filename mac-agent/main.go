@@ -1,5 +1,8 @@
-// CybermanMac agent 2.0: token-gated LAN HTTP server that lets Joseph's phone
+// CybermanMac agent: token-gated LAN HTTPS server that lets Joseph's phone
 // remote-control his Mac. LAN only — never port-forward this.
+// 2.3.1 adds TLS (self-signed ECDSA, fingerprint-pinned by clients; see
+// tls.go). Plain HTTP only via the explicit CYBERMANMAC_HTTP_ROLLBACK=1 /
+// --http-rollback recovery switch.
 //
 // 2.0 adds: /api/monitor, /api/input/mouse, /api/input/key, a root-confined
 // file manager under /api/fs/, /api/screen/info, and /api/automation/run.
@@ -15,6 +18,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -42,7 +46,7 @@ import (
 	"time"
 )
 
-const version = "2.3"
+const version = "2.3.1"
 
 type Config struct {
 	Token       string `json:"-"` // Runtime only. Never serialized.
@@ -233,7 +237,8 @@ func restrictPeerNetworks(next http.Handler) http.Handler {
 	})
 }
 
-func serveOnPrivateInterfaces(srv *http.Server, port int) error {
+// tlsCfg nil means explicit HTTP rollback; non-nil wraps every listener.
+func serveOnPrivateInterfaces(srv *http.Server, port int, tlsCfg *tls.Config) error {
 	listeners := make(map[string]net.Listener)
 	reconcile := func() {
 		current := make(map[string]bool)
@@ -249,7 +254,7 @@ func serveOnPrivateInterfaces(srv *http.Server, port int) error {
 				continue
 			}
 			listeners[address] = listener
-			go func(l net.Listener) { _ = srv.Serve(l) }(listener)
+			go func(l net.Listener) { _ = srv.Serve(wrapListener(l, tlsCfg)) }(listener)
 		}
 		for address, listener := range listeners {
 			if !current[address] {
@@ -374,7 +379,12 @@ func handlePing(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleStatus(w http.ResponseWriter, r *http.Request) {
-	info := map[string]any{"ok": true, "os": runtime.GOOS, "time": time.Now().Format(time.RFC3339)}
+	// Authenticated status: version + transport. The fingerprint is safe
+	// to show here (it is a public pin value, printed in the startup log);
+	// it lets a paired client confirm it pinned the cert this agent serves.
+	info := map[string]any{"ok": true, "os": runtime.GOOS, "version": version,
+		"time":       time.Now().Format(time.RFC3339),
+		"tlsEnabled": agentTLSEnabled, "tlsFingerprint": agentTLSFingerprint}
 	if host, err := os.Hostname(); err == nil {
 		info["host"] = host
 	}
@@ -891,6 +901,8 @@ func main() {
 	setPw := flag.Bool("set-password", false, "set/change the command password and exit")
 	resetToken := flag.Bool("reset-token", false, "generate a new pairing token")
 	rootFlag := flag.String("root", "", "file-manager root folder (default $HOME; persisted in config)")
+	httpRollback := flag.Bool("http-rollback", false, "RECOVERY ONLY: serve plain HTTP instead of HTTPS (same as CYBERMANMAC_HTTP_ROLLBACK=1)")
+	printFP := flag.Bool("print-tls-fingerprint", false, "print the TLS certificate SHA256 fingerprint and exit (generates the cert on first run)")
 	flag.Parse()
 
 	if *resetToken && !hasInteractiveStdin() {
@@ -908,6 +920,31 @@ func main() {
 	if *resetToken {
 		fmt.Printf("New pairing token (copy now; it will not be shown again): %s\n", tokenProvisioningOutput)
 		return
+	}
+	if *printFP {
+		_, fp, err := loadOrCreateTLSConfig(cfgDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "tls error:", err)
+			os.Exit(1)
+		}
+		fmt.Println(fp)
+		return
+	}
+	// Transport decision, fail-closed: HTTPS unless the explicit rollback
+	// switch is set; a certificate error aborts startup, never downgrades.
+	var tlsCfg *tls.Config
+	if httpRollbackRequested(*httpRollback) {
+		agentTLSEnabled = false
+		agentTLSFingerprint = ""
+		fmt.Fprintln(os.Stderr, "WARNING: CYBERMANMAC_HTTP_ROLLBACK is set — serving PLAIN HTTP (recovery only). Unset it and restart to return to HTTPS.")
+	} else {
+		var err error
+		tlsCfg, agentTLSFingerprint, err = loadOrCreateTLSConfig(cfgDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "tls error (fail-closed, not serving plain HTTP):", err)
+			os.Exit(1)
+		}
+		agentTLSEnabled = true
 	}
 	if cfg.CmdHash == "" {
 		if fi, _ := os.Stdin.Stat(); fi != nil && (fi.Mode()&os.ModeCharDevice) != 0 {
@@ -956,7 +993,15 @@ func main() {
 	mux.HandleFunc("/api/automation/run", auth(handleAutomation))
 
 	ips := localIPs()
-	fmt.Printf("🤖 CybermanMac agent %s running on private LAN/Tailscale interfaces.\n", version)
+	scheme := "https"
+	if !agentTLSEnabled {
+		scheme = "http (ROLLBACK)"
+	}
+	fmt.Printf("🤖 CybermanMac agent %s running on private LAN/Tailscale interfaces (%s).\n", version, scheme)
+	if agentTLSEnabled {
+		fmt.Printf("   TLS fingerprint (SHA256): %s\n", agentTLSFingerprint)
+		fmt.Printf("CYBERMANMAC_TLS_FINGERPRINT=%s\n", agentTLSFingerprint)
+	}
 	for _, ip := range ips {
 		fmt.Printf("   Available address: %s   Port: %d\n", ip, cfg.Port)
 	}
@@ -981,7 +1026,7 @@ func main() {
 		WriteTimeout:      10 * time.Minute,
 		IdleTimeout:       60 * time.Second,
 	}
-	if err := serveOnPrivateInterfaces(srv, cfg.Port); err != nil {
+	if err := serveOnPrivateInterfaces(srv, cfg.Port, tlsCfg); err != nil {
 		fmt.Fprintln(os.Stderr, "server error:", err)
 		os.Exit(1)
 	}
